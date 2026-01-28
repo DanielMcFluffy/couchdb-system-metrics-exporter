@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -23,14 +24,17 @@ import (
 
 // Config holds the application configuration.
 type Config struct {
-	CouchDBURL     string
-	ListenAddr     string
-	ScrapeInterval time.Duration
-	Hostname       string
-	PodName        string
-	Namespace      string
-	ClusterName    string
-	HTTPTimeout    time.Duration
+	CouchDBURL      string
+	ListenAddr      string
+	ScrapeInterval  time.Duration
+	Hostname        string
+	PodName         string
+	Namespace       string
+	ClusterName     string
+	HTTPTimeout     time.Duration
+	FetchMaxRetries int
+	FetchRetryDelay time.Duration
+	ScrapeTimeout   time.Duration
 }
 
 func main() {
@@ -41,11 +45,19 @@ func main() {
 	cfg := loadConfig()
 	log.Printf("Configuration: CouchDB URL=%s, Listen=%s, Hostname=%s",
 		sanitizeURL(cfg.CouchDBURL), cfg.ListenAddr, cfg.Hostname)
+	log.Printf("Retry config: MaxRetries=%d, RetryDelay=%s, ScrapeTimeout=%s, HTTPTimeout=%s",
+		cfg.FetchMaxRetries, cfg.FetchRetryDelay, cfg.ScrapeTimeout, cfg.HTTPTimeout)
 
-	// Create CouchDB client
-	couchClient := client.NewClient(cfg.CouchDBURL, cfg.HTTPTimeout)
+	// Create CouchDB client with retry configuration
+	couchClient := client.NewClient(client.ClientConfig{
+		BaseURL:       cfg.CouchDBURL,
+		HTTPTimeout:   cfg.HTTPTimeout,
+		MaxRetries:    cfg.FetchMaxRetries,
+		RetryDelay:    cfg.FetchRetryDelay,
+		ScrapeTimeout: cfg.ScrapeTimeout,
+	})
 
-	// Discover node name with retries
+	// Discover node name with retries (uses built-in retry logic now)
 	if err := discoverNodeWithRetry(couchClient, cfg.Hostname, 5, 5*time.Second); err != nil {
 		log.Fatalf("Failed to discover CouchDB node: %v", err)
 	}
@@ -93,7 +105,7 @@ func main() {
 		Addr:         cfg.ListenAddr,
 		Handler:      mux,
 		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		WriteTimeout: cfg.ScrapeTimeout + 10*time.Second, // Allow for scrape timeout + buffer
 		IdleTimeout:  60 * time.Second,
 	}
 
@@ -126,14 +138,17 @@ func main() {
 // loadConfig loads configuration from environment variables.
 func loadConfig() Config {
 	cfg := Config{
-		CouchDBURL:     getEnv("COUCHDB_URL", "http://localhost:5984"),
-		ListenAddr:     getEnv("LISTEN_ADDR", ":9984"),
-		Hostname:       getEnv("HOSTNAME", ""),
-		PodName:        getEnv("POD_NAME", ""),
-		Namespace:      getEnv("NAMESPACE", "default"),
-		ClusterName:    getEnv("CLUSTER_NAME", "default"),
-		HTTPTimeout:    parseDuration(getEnv("HTTP_TIMEOUT", "10s"), 10*time.Second),
-		ScrapeInterval: parseDuration(getEnv("SCRAPE_INTERVAL", "15s"), 15*time.Second),
+		CouchDBURL:      getEnv("COUCHDB_URL", "http://localhost:5984"),
+		ListenAddr:      getEnv("LISTEN_ADDR", ":9984"),
+		Hostname:        getEnv("HOSTNAME", ""),
+		PodName:         getEnv("POD_NAME", ""),
+		Namespace:       getEnv("NAMESPACE", "default"),
+		ClusterName:     getEnv("CLUSTER_NAME", "default"),
+		HTTPTimeout:     parseDuration(getEnv("HTTP_TIMEOUT", "10s"), 10*time.Second),
+		ScrapeInterval:  parseDuration(getEnv("SCRAPE_INTERVAL", "15s"), 15*time.Second),
+		FetchMaxRetries: parseInt(getEnv("FETCH_MAX_RETRIES", "3"), 3),
+		FetchRetryDelay: parseDuration(getEnv("FETCH_RETRY_DELAY", "500ms"), 500*time.Millisecond),
+		ScrapeTimeout:   parseDuration(getEnv("SCRAPE_TIMEOUT", "30s"), 30*time.Second),
 	}
 
 	// If POD_NAME is not set, use HOSTNAME as fallback
@@ -171,7 +186,17 @@ func parseDuration(s string, defaultValue time.Duration) time.Duration {
 	return d
 }
 
+// parseInt parses an integer string with a default fallback.
+func parseInt(s string, defaultValue int) int {
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return defaultValue
+	}
+	return v
+}
+
 // discoverNodeWithRetry attempts to discover the CouchDB node name with retries.
+// This is used at startup before the client's internal retry logic takes over.
 func discoverNodeWithRetry(c *client.Client, hostname string, maxRetries int, retryInterval time.Duration) error {
 	var lastErr error
 	for i := 0; i < maxRetries; i++ {

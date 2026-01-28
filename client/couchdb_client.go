@@ -2,10 +2,13 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -13,27 +16,158 @@ import (
 	"github.com/feedme/couchdb-system-metrics-exporter/types"
 )
 
-// Client is an HTTP client for CouchDB.
+// Client is an HTTP client for CouchDB with retry support.
 type Client struct {
-	baseURL    string
-	nodeName   string
-	httpClient *http.Client
+	baseURL       string
+	nodeName      string
+	httpClient    *http.Client
+	maxRetries    int
+	retryDelay    time.Duration
+	scrapeTimeout time.Duration
 }
 
-// NewClient creates a new CouchDB client.
-func NewClient(baseURL string, timeout time.Duration) *Client {
+// ClientConfig holds configuration for creating a new Client.
+type ClientConfig struct {
+	BaseURL       string
+	HTTPTimeout   time.Duration
+	MaxRetries    int
+	RetryDelay    time.Duration
+	ScrapeTimeout time.Duration
+}
+
+// httpError represents an HTTP error with status code for retry decisions.
+type httpError struct {
+	statusCode int
+	body       string
+}
+
+func (e *httpError) Error() string {
+	return fmt.Sprintf("unexpected status code %d: %s", e.statusCode, e.body)
+}
+
+func (e *httpError) StatusCode() int {
+	return e.statusCode
+}
+
+// NewClient creates a new CouchDB client with retry support.
+func NewClient(cfg ClientConfig) *Client {
 	return &Client{
-		baseURL: strings.TrimSuffix(baseURL, "/"),
+		baseURL: strings.TrimSuffix(cfg.BaseURL, "/"),
 		httpClient: &http.Client{
-			Timeout: timeout,
+			Timeout: cfg.HTTPTimeout,
 		},
+		maxRetries:    cfg.MaxRetries,
+		retryDelay:    cfg.RetryDelay,
+		scrapeTimeout: cfg.ScrapeTimeout,
 	}
+}
+
+// isRetryableError determines if an error is transient and worth retrying.
+func isRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	// Check for retryable HTTP status codes (502, 503, 504)
+	var httpErr *httpError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode() {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		default:
+			return false
+		}
+	}
+
+	// Check for context deadline exceeded (timeout)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+
+	// Check for network timeout
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+
+	// Check error message for common transient failures
+	errStr := strings.ToLower(err.Error())
+	retryablePatterns := []string{
+		"connection refused",
+		"connection reset",
+		"no such host",
+		"i/o timeout",
+		"network is unreachable",
+		"temporary failure",
+		"eof",
+	}
+	for _, pattern := range retryablePatterns {
+		if strings.Contains(errStr, pattern) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// doWithRetry executes an operation with retry logic and respects context timeout.
+func (c *Client) doWithRetry(ctx context.Context, operationName string, operation func(ctx context.Context) error) error {
+	var lastErr error
+
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		// Check if context is already cancelled
+		select {
+		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("%s: scrape timeout after %d attempts: %w", operationName, attempt, lastErr)
+			}
+			return fmt.Errorf("%s: scrape timeout: %w", operationName, ctx.Err())
+		default:
+		}
+
+		lastErr = operation(ctx)
+		if lastErr == nil {
+			if attempt > 0 {
+				log.Printf("%s: succeeded on attempt %d/%d", operationName, attempt+1, c.maxRetries+1)
+			}
+			return nil
+		}
+
+		// Check if error is retryable
+		if !isRetryableError(lastErr) {
+			return lastErr // Non-retryable, fail immediately
+		}
+
+		if attempt < c.maxRetries {
+			delay := c.retryDelay * time.Duration(1<<attempt) // Exponential backoff: 500ms, 1s, 2s, ...
+			log.Printf("%s: retryable error (attempt %d/%d), retrying in %v: %v",
+				operationName, attempt+1, c.maxRetries+1, delay, lastErr)
+
+			// Wait with context cancellation support
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("%s: scrape timeout during retry wait: %w", operationName, lastErr)
+			case <-time.After(delay):
+			}
+		}
+	}
+
+	return fmt.Errorf("%s: all %d attempts failed: %w", operationName, c.maxRetries+1, lastErr)
 }
 
 // DiscoverNodeName discovers the CouchDB node name by querying /_membership
 // and matching the hostname against the returned nodes.
 func (c *Client) DiscoverNodeName(hostname string) error {
-	membership, err := c.fetchMembership()
+	return c.DiscoverNodeNameWithContext(context.Background(), hostname)
+}
+
+// DiscoverNodeNameWithContext discovers the CouchDB node name with context support.
+func (c *Client) DiscoverNodeNameWithContext(parentCtx context.Context, hostname string) error {
+	// Create context with scrape timeout
+	ctx, cancel := context.WithTimeout(parentCtx, c.scrapeTimeout)
+	defer cancel()
+
+	membership, err := c.fetchMembershipWithContext(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to fetch membership: %w", err)
 	}
@@ -70,54 +204,128 @@ func (c *Client) GetNodeName() string {
 	return c.nodeName
 }
 
-// fetchMembership fetches the cluster membership information.
-func (c *Client) fetchMembership() (*types.Membership, error) {
-	url := fmt.Sprintf("%s/_membership", c.baseURL)
+// fetchMembershipWithContext fetches the cluster membership information with retry support.
+func (c *Client) fetchMembershipWithContext(ctx context.Context) (*types.Membership, error) {
+	var membership *types.Membership
 
-	resp, err := c.httpClient.Get(url)
-	if err != nil {
-		return nil, fmt.Errorf("HTTP request failed: %w", err)
-	}
-	defer resp.Body.Close()
+	err := c.doWithRetry(ctx, "fetchMembership", func(ctx context.Context) error {
+		url := fmt.Sprintf("%s/_membership", c.baseURL)
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("unexpected status code %d: %s", resp.StatusCode, string(body))
-	}
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		if err != nil {
+			return fmt.Errorf("failed to create request: %w", err)
+		}
 
-	var membership types.Membership
-	if err := json.NewDecoder(resp.Body).Decode(&membership); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("HTTP request failed: %w", err)
+		}
+		defer resp.Body.Close()
 
-	return &membership, nil
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			return &httpError{statusCode: resp.StatusCode, body: string(body)}
+		}
+
+		var m types.Membership
+		if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+			return fmt.Errorf("failed to decode response: %w", err)
+		}
+		membership = &m
+		return nil
+	})
+
+	return membership, err
 }
 
 // FetchSystemMetrics fetches the _system metrics from CouchDB.
 func (c *Client) FetchSystemMetrics() (*types.SystemMetrics, error) {
+	return c.FetchSystemMetricsWithContext(context.Background())
+}
+
+// FetchSystemMetricsWithContext fetches the _system metrics from CouchDB with context support.
+func (c *Client) FetchSystemMetricsWithContext(parentCtx context.Context) (*types.SystemMetrics, error) {
 	if c.nodeName == "" {
 		return nil, fmt.Errorf("node name not set; call DiscoverNodeName first")
 	}
 
-	url := fmt.Sprintf("%s/_node/%s/_system", c.baseURL, c.nodeName)
+	// Create context with scrape timeout
+	ctx, cancel := context.WithTimeout(parentCtx, c.scrapeTimeout)
+	defer cancel()
 
-	resp, err := c.httpClient.Get(url)
-	if err != nil {
-		return nil, fmt.Errorf("HTTP request failed: %w", err)
-	}
-	defer resp.Body.Close()
+	var metrics *types.SystemMetrics
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("unexpected status code %d: %s", resp.StatusCode, string(body))
-	}
+	err := c.doWithRetry(ctx, "FetchSystemMetrics", func(ctx context.Context) error {
+		url := fmt.Sprintf("%s/_node/%s/_system", c.baseURL, c.nodeName)
 
-	var metrics types.SystemMetrics
-	if err := json.NewDecoder(resp.Body).Decode(&metrics); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		if err != nil {
+			return fmt.Errorf("failed to create request: %w", err)
+		}
 
-	return &metrics, nil
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("HTTP request failed: %w", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			return &httpError{statusCode: resp.StatusCode, body: string(body)}
+		}
+
+		var m types.SystemMetrics
+		if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+			return fmt.Errorf("failed to decode response: %w", err)
+		}
+		metrics = &m
+		return nil
+	})
+
+	return metrics, err
+}
+
+// FetchActiveTasks fetches active tasks from CouchDB.
+func (c *Client) FetchActiveTasks() ([]types.ActiveTask, error) {
+	return c.FetchActiveTasksWithContext(context.Background())
+}
+
+// FetchActiveTasksWithContext fetches active tasks from CouchDB with context support.
+func (c *Client) FetchActiveTasksWithContext(parentCtx context.Context) ([]types.ActiveTask, error) {
+	// Create context with scrape timeout
+	ctx, cancel := context.WithTimeout(parentCtx, c.scrapeTimeout)
+	defer cancel()
+
+	var tasks []types.ActiveTask
+
+	err := c.doWithRetry(ctx, "FetchActiveTasks", func(ctx context.Context) error {
+		url := fmt.Sprintf("%s/_active_tasks", c.baseURL)
+
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		if err != nil {
+			return fmt.Errorf("failed to create request: %w", err)
+		}
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("HTTP request failed: %w", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			return &httpError{statusCode: resp.StatusCode, body: string(body)}
+		}
+
+		var activeTasks []types.ActiveTask
+		if err := json.NewDecoder(resp.Body).Decode(&activeTasks); err != nil {
+			return fmt.Errorf("failed to decode response: %w", err)
+		}
+		tasks = activeTasks
+		return nil
+	})
+
+	return tasks, err
 }
 
 // IsReady checks if the client has successfully discovered the node name
@@ -128,17 +336,33 @@ func (c *Client) IsReady() bool {
 
 // HealthCheck performs a basic health check against CouchDB.
 func (c *Client) HealthCheck() error {
-	url := fmt.Sprintf("%s/", c.baseURL)
+	return c.HealthCheckWithContext(context.Background())
+}
 
-	resp, err := c.httpClient.Get(url)
-	if err != nil {
-		return fmt.Errorf("health check failed: %w", err)
-	}
-	defer resp.Body.Close()
+// HealthCheckWithContext performs a basic health check against CouchDB with context support.
+func (c *Client) HealthCheckWithContext(parentCtx context.Context) error {
+	// Use a shorter timeout for health checks (don't use full scrape timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, c.scrapeTimeout)
+	defer cancel()
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("health check returned status %d", resp.StatusCode)
-	}
+	return c.doWithRetry(ctx, "HealthCheck", func(ctx context.Context) error {
+		url := fmt.Sprintf("%s/", c.baseURL)
 
-	return nil
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		if err != nil {
+			return fmt.Errorf("failed to create request: %w", err)
+		}
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("health check failed: %w", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			return &httpError{statusCode: resp.StatusCode, body: fmt.Sprintf("health check returned status %d", resp.StatusCode)}
+		}
+
+		return nil
+	})
 }

@@ -6,6 +6,7 @@ A Prometheus exporter for CouchDB `/_node/{node}/_system` metrics. Designed to r
 
 This exporter:
 - Scrapes CouchDB's `/_node/{node}/_system` endpoint
+- Scrapes CouchDB's `/_active_tasks` endpoint for active compaction task progress
 - Converts JSON metrics to Prometheus format
 - Auto-discovers the CouchDB node name via `/_membership` endpoint
 - Exposes metrics on `/metrics` endpoint for Prometheus/VictoriaMetrics to scrape
@@ -17,6 +18,14 @@ This exporter:
 - **Kubernetes Native**: Designed for sidecar deployment with proper labels for multi-pod identification
 - **Health Checks**: Provides `/health` and `/ready` endpoints for Kubernetes probes
 - **Lightweight**: Small binary size with minimal dependencies
+- **Multi-Architecture**: Supports both `linux/amd64` and `linux/arm64`
+
+## Supported Architectures
+
+| Architecture | Platform | Description |
+|--------------|----------|-------------|
+| `linux/amd64` | x86-64 | Standard Intel/AMD servers |
+| `linux/arm64` | ARM64 | AWS Graviton, Apple Silicon (M1/M2/M3), ARM servers |
 
 ## Configuration
 
@@ -30,7 +39,38 @@ Configuration is done via environment variables:
 | `POD_NAME` | Kubernetes pod name | Falls back to `HOSTNAME` |
 | `NAMESPACE` | Kubernetes namespace | `default` |
 | `CLUSTER_NAME` | Custom cluster identifier | `default` |
-| `HTTP_TIMEOUT` | HTTP client timeout | `10s` |
+| `HTTP_TIMEOUT` | HTTP client timeout for a single request | `10s` |
+| `FETCH_MAX_RETRIES` | Maximum retry attempts for failed CouchDB requests | `3` |
+| `FETCH_RETRY_DELAY` | Base delay between retries (exponential backoff) | `500ms` |
+| `SCRAPE_TIMEOUT` | Maximum total time for a scrape including all retries | `30s` |
+
+### Retry Behavior
+
+The exporter automatically retries failed requests to CouchDB for transient errors:
+
+**Retryable errors (will retry):**
+- HTTP 502, 503, 504 (Bad Gateway, Service Unavailable, Gateway Timeout)
+- Connection refused/reset
+- Network timeouts (`context deadline exceeded`)
+- DNS resolution failures
+
+**Non-retryable errors (fail immediately):**
+- HTTP 401, 403 (authentication issues)
+- HTTP 404 (wrong endpoint)
+- HTTP 400 (bad request)
+- JSON parsing errors
+
+**Exponential backoff:**
+- Attempt 1: immediate
+- Attempt 2: wait 500ms
+- Attempt 3: wait 1s
+- Attempt 4: wait 2s
+
+**Timeout behavior:**
+- `HTTP_TIMEOUT` (10s): Maximum time for a single HTTP request
+- `SCRAPE_TIMEOUT` (30s): Hard cap on total time for all retries combined
+
+> **Note:** When configuring Prometheus/VictoriaMetrics, set the scrape timeout to be at least equal to or greater than `SCRAPE_TIMEOUT` (recommend 60s).
 
 ### CouchDB Authentication
 
@@ -104,11 +144,36 @@ For detailed message queues (with statistics):
 | `couchdb_message_queue_p90{queue="..."}` | 90th percentile of queue length |
 | `couchdb_message_queue_p99{queue="..."}` | 99th percentile of queue length |
 
+### Active Compaction Metrics (Gauges)
+
+The exporter reads `/_active_tasks` and emits per-task metrics for active `database_compaction` and `view_compaction` tasks only. `/_active_tasks` can return cluster-wide tasks, so each sidecar filters tasks to its own discovered `node_name` to avoid duplicate series.
+
+Active compaction metrics include the common labels plus:
+- `task_type`: `database_compaction` or `view_compaction`
+- `database_hash`: first 16 hex characters of the SHA-256 hash of the CouchDB database path
+- `design_document`: design document name for view compactions, or `none`
+- `pid`: CouchDB task process id
+
+The raw database path is intentionally not exported as a label to reduce cardinality and avoid exposing database names.
+
+| Metric | Description |
+|--------|-------------|
+| `couchdb_active_compaction_task` | Active compaction task marker; value is `1` while the task is present |
+| `couchdb_active_compaction_progress_percent` | Compaction progress percentage reported by CouchDB |
+| `couchdb_active_compaction_changes_done` | Number of changes processed by the compaction task |
+| `couchdb_active_compaction_total_changes` | Total changes expected for the compaction task |
+| `couchdb_active_compaction_remaining_changes` | `total_changes - changes_done`, clamped at zero |
+| `couchdb_active_compaction_age_seconds` | Seconds since `started_on` |
+| `couchdb_active_compaction_update_age_seconds` | Seconds since `updated_on`; useful for stuck-progress alerts |
+| `couchdb_active_compaction_changes_per_second` | Average changes processed per second since task start |
+| `couchdb_active_compaction_estimated_remaining_seconds` | Estimated remaining seconds based on average changes per second |
+
 ### Exporter Metrics
 
 | Metric | Description |
 |--------|-------------|
 | `couchdb_exporter_scrape_successful` | Whether the last scrape was successful (1 = success, 0 = failure) |
+| `couchdb_active_tasks_scrape_successful` | Whether the last `/_active_tasks` scrape was successful (1 = success, 0 = failure) |
 
 ## HTTP Endpoints
 
@@ -123,8 +188,13 @@ For detailed message queues (with statistics):
 ### Local Build
 
 ```bash
-# Build binary
+# Build binary (native architecture)
 make build
+
+# Build for specific architectures
+make build-linux-amd64    # Linux x86-64
+make build-linux-arm64    # Linux ARM64
+make build-linux-all      # Both architectures
 
 # Run tests
 make test
@@ -138,8 +208,18 @@ make run
 ### Docker Build
 
 ```bash
-# Build Docker image
+# Build Docker image (single architecture, for local development)
 make docker-build
+
+# Build multi-architecture Docker image (requires docker buildx)
+# First, create a buildx builder if you haven't:
+docker buildx create --name multiarch --use
+
+# Build for both amd64 and arm64
+make docker-buildx
+
+# Build and push multi-arch image to registry
+make docker-buildx-push
 
 # Run tests in Docker
 make docker-test

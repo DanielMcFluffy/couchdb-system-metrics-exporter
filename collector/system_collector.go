@@ -2,8 +2,11 @@
 package collector
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -58,11 +61,24 @@ type SystemCollector struct {
 	// Scrape metrics
 	scrapeSuccessful *prometheus.Desc
 	scrapeDuration   *prometheus.Desc
+
+	// Active task metrics
+	activeTasksScrapeSuccessful        *prometheus.Desc
+	activeCompactionTask               *prometheus.Desc
+	activeCompactionProgressPercent    *prometheus.Desc
+	activeCompactionChangesDone        *prometheus.Desc
+	activeCompactionTotalChanges       *prometheus.Desc
+	activeCompactionAgeSeconds         *prometheus.Desc
+	activeCompactionUpdateAgeSeconds   *prometheus.Desc
+	activeCompactionRemainingChanges   *prometheus.Desc
+	activeCompactionChangesPerSecond   *prometheus.Desc
+	activeCompactionEstimatedRemaining *prometheus.Desc
 }
 
 // NewSystemCollector creates a new SystemCollector.
 func NewSystemCollector(c *client.Client, labels Labels) *SystemCollector {
 	commonLabels := []string{"node_name", "pod_name", "namespace", "cluster_name"}
+	activeTaskLabels := append(commonLabels, "task_type", "database_hash", "design_document", "pid")
 
 	return &SystemCollector{
 		client: c,
@@ -219,6 +235,68 @@ func NewSystemCollector(c *client.Client, labels Labels) *SystemCollector {
 			commonLabels,
 			nil,
 		),
+
+		// Active task metrics
+		activeTasksScrapeSuccessful: prometheus.NewDesc(
+			prometheus.BuildFQName(namespace, "active_tasks", "scrape_successful"),
+			"Whether the last active tasks scrape was successful (1 = success, 0 = failure)",
+			commonLabels,
+			nil,
+		),
+		activeCompactionTask: prometheus.NewDesc(
+			prometheus.BuildFQName(namespace, "", "active_compaction_task"),
+			"Active CouchDB compaction task. Value is 1 while the task is present in /_active_tasks",
+			activeTaskLabels,
+			nil,
+		),
+		activeCompactionProgressPercent: prometheus.NewDesc(
+			prometheus.BuildFQName(namespace, "", "active_compaction_progress_percent"),
+			"Active CouchDB compaction progress percentage from /_active_tasks",
+			activeTaskLabels,
+			nil,
+		),
+		activeCompactionChangesDone: prometheus.NewDesc(
+			prometheus.BuildFQName(namespace, "", "active_compaction_changes_done"),
+			"Number of changes processed by an active CouchDB compaction task",
+			activeTaskLabels,
+			nil,
+		),
+		activeCompactionTotalChanges: prometheus.NewDesc(
+			prometheus.BuildFQName(namespace, "", "active_compaction_total_changes"),
+			"Total changes expected for an active CouchDB compaction task",
+			activeTaskLabels,
+			nil,
+		),
+		activeCompactionAgeSeconds: prometheus.NewDesc(
+			prometheus.BuildFQName(namespace, "", "active_compaction_age_seconds"),
+			"Age in seconds of an active CouchDB compaction task",
+			activeTaskLabels,
+			nil,
+		),
+		activeCompactionUpdateAgeSeconds: prometheus.NewDesc(
+			prometheus.BuildFQName(namespace, "", "active_compaction_update_age_seconds"),
+			"Seconds since an active CouchDB compaction task was last updated",
+			activeTaskLabels,
+			nil,
+		),
+		activeCompactionRemainingChanges: prometheus.NewDesc(
+			prometheus.BuildFQName(namespace, "", "active_compaction_remaining_changes"),
+			"Estimated remaining changes for an active CouchDB compaction task",
+			activeTaskLabels,
+			nil,
+		),
+		activeCompactionChangesPerSecond: prometheus.NewDesc(
+			prometheus.BuildFQName(namespace, "", "active_compaction_changes_per_second"),
+			"Average changes processed per second since an active CouchDB compaction task started",
+			activeTaskLabels,
+			nil,
+		),
+		activeCompactionEstimatedRemaining: prometheus.NewDesc(
+			prometheus.BuildFQName(namespace, "", "active_compaction_estimated_remaining_seconds"),
+			"Estimated seconds remaining for an active CouchDB compaction task based on average changes per second",
+			activeTaskLabels,
+			nil,
+		),
 	}
 }
 
@@ -248,6 +326,16 @@ func (c *SystemCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.messageQueueP99
 	ch <- c.scrapeSuccessful
 	ch <- c.scrapeDuration
+	ch <- c.activeTasksScrapeSuccessful
+	ch <- c.activeCompactionTask
+	ch <- c.activeCompactionProgressPercent
+	ch <- c.activeCompactionChangesDone
+	ch <- c.activeCompactionTotalChanges
+	ch <- c.activeCompactionAgeSeconds
+	ch <- c.activeCompactionUpdateAgeSeconds
+	ch <- c.activeCompactionRemainingChanges
+	ch <- c.activeCompactionChangesPerSecond
+	ch <- c.activeCompactionEstimatedRemaining
 }
 
 // Collect implements prometheus.Collector.
@@ -270,37 +358,46 @@ func (c *SystemCollector) Collect(ch chan<- prometheus.Metric) {
 	if err != nil {
 		log.Printf("Error fetching system metrics: %v", err)
 		ch <- prometheus.MustNewConstMetric(c.scrapeSuccessful, prometheus.GaugeValue, 0, commonLabelValues...)
-		return
+	} else {
+		ch <- prometheus.MustNewConstMetric(c.scrapeSuccessful, prometheus.GaugeValue, 1, commonLabelValues...)
+
+		// Emit gauge metrics
+		ch <- prometheus.MustNewConstMetric(c.uptime, prometheus.GaugeValue, float64(metrics.Uptime), commonLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.runQueue, prometheus.GaugeValue, float64(metrics.RunQueue), commonLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.runQueueDirtyCPU, prometheus.GaugeValue, float64(metrics.RunQueueDirtyCPU), commonLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.etsTableCount, prometheus.GaugeValue, float64(metrics.EtsTableCount), commonLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.osProcCount, prometheus.GaugeValue, float64(metrics.OSProcCount), commonLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.staleProcCount, prometheus.GaugeValue, float64(metrics.StaleProcCount), commonLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.processCount, prometheus.GaugeValue, float64(metrics.ProcessCount), commonLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.processLimit, prometheus.GaugeValue, float64(metrics.ProcessLimit), commonLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.internalReplicationJobs, prometheus.GaugeValue, float64(metrics.InternalReplicationJobs), commonLabelValues...)
+
+		// Emit memory metrics with type label
+		c.emitMemoryMetrics(ch, metrics.Memory, commonLabelValues)
+
+		// Emit counter metrics
+		ch <- prometheus.MustNewConstMetric(c.contextSwitchesTotal, prometheus.CounterValue, float64(metrics.ContextSwitches), commonLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.reductionsTotal, prometheus.CounterValue, float64(metrics.Reductions), commonLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.gcCountTotal, prometheus.CounterValue, float64(metrics.GarbageCollectionCount), commonLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.gcWordsReclaimedTotal, prometheus.CounterValue, float64(metrics.WordsReclaimed), commonLabelValues...)
+
+		// Emit I/O metrics with direction label
+		ch <- prometheus.MustNewConstMetric(c.ioBytesTotal, prometheus.CounterValue, float64(metrics.IOInput), append(commonLabelValues, "input")...)
+		ch <- prometheus.MustNewConstMetric(c.ioBytesTotal, prometheus.CounterValue, float64(metrics.IOOutput), append(commonLabelValues, "output")...)
+
+		// Emit message queue metrics
+		c.emitMessageQueueMetrics(ch, metrics.MessageQueues, commonLabelValues)
 	}
 
-	ch <- prometheus.MustNewConstMetric(c.scrapeSuccessful, prometheus.GaugeValue, 1, commonLabelValues...)
-
-	// Emit gauge metrics
-	ch <- prometheus.MustNewConstMetric(c.uptime, prometheus.GaugeValue, float64(metrics.Uptime), commonLabelValues...)
-	ch <- prometheus.MustNewConstMetric(c.runQueue, prometheus.GaugeValue, float64(metrics.RunQueue), commonLabelValues...)
-	ch <- prometheus.MustNewConstMetric(c.runQueueDirtyCPU, prometheus.GaugeValue, float64(metrics.RunQueueDirtyCPU), commonLabelValues...)
-	ch <- prometheus.MustNewConstMetric(c.etsTableCount, prometheus.GaugeValue, float64(metrics.EtsTableCount), commonLabelValues...)
-	ch <- prometheus.MustNewConstMetric(c.osProcCount, prometheus.GaugeValue, float64(metrics.OSProcCount), commonLabelValues...)
-	ch <- prometheus.MustNewConstMetric(c.staleProcCount, prometheus.GaugeValue, float64(metrics.StaleProcCount), commonLabelValues...)
-	ch <- prometheus.MustNewConstMetric(c.processCount, prometheus.GaugeValue, float64(metrics.ProcessCount), commonLabelValues...)
-	ch <- prometheus.MustNewConstMetric(c.processLimit, prometheus.GaugeValue, float64(metrics.ProcessLimit), commonLabelValues...)
-	ch <- prometheus.MustNewConstMetric(c.internalReplicationJobs, prometheus.GaugeValue, float64(metrics.InternalReplicationJobs), commonLabelValues...)
-
-	// Emit memory metrics with type label
-	c.emitMemoryMetrics(ch, metrics.Memory, commonLabelValues)
-
-	// Emit counter metrics
-	ch <- prometheus.MustNewConstMetric(c.contextSwitchesTotal, prometheus.CounterValue, float64(metrics.ContextSwitches), commonLabelValues...)
-	ch <- prometheus.MustNewConstMetric(c.reductionsTotal, prometheus.CounterValue, float64(metrics.Reductions), commonLabelValues...)
-	ch <- prometheus.MustNewConstMetric(c.gcCountTotal, prometheus.CounterValue, float64(metrics.GarbageCollectionCount), commonLabelValues...)
-	ch <- prometheus.MustNewConstMetric(c.gcWordsReclaimedTotal, prometheus.CounterValue, float64(metrics.WordsReclaimed), commonLabelValues...)
-
-	// Emit I/O metrics with direction label
-	ch <- prometheus.MustNewConstMetric(c.ioBytesTotal, prometheus.CounterValue, float64(metrics.IOInput), append(commonLabelValues, "input")...)
-	ch <- prometheus.MustNewConstMetric(c.ioBytesTotal, prometheus.CounterValue, float64(metrics.IOOutput), append(commonLabelValues, "output")...)
-
-	// Emit message queue metrics
-	c.emitMessageQueueMetrics(ch, metrics.MessageQueues, commonLabelValues)
+	// Emit active compaction task metrics independently from _system metrics.
+	activeTasks, err := c.client.FetchActiveTasks()
+	if err != nil {
+		log.Printf("Error fetching active tasks: %v", err)
+		ch <- prometheus.MustNewConstMetric(c.activeTasksScrapeSuccessful, prometheus.GaugeValue, 0, commonLabelValues...)
+		return
+	}
+	ch <- prometheus.MustNewConstMetric(c.activeTasksScrapeSuccessful, prometheus.GaugeValue, 1, commonLabelValues...)
+	c.emitActiveCompactionMetrics(ch, activeTasks, commonLabelValues)
 }
 
 // emitMemoryMetrics emits memory metrics with the type label.
@@ -346,6 +443,83 @@ func (c *SystemCollector) emitMessageQueueMetrics(ch chan<- prometheus.Metric, q
 			ch <- prometheus.MustNewConstMetric(c.messageQueueSize, prometheus.GaugeValue, float64(simpleValue), queueLabels...)
 		}
 	}
+}
+
+// emitActiveCompactionMetrics emits per-task metrics for database and view compactions.
+func (c *SystemCollector) emitActiveCompactionMetrics(ch chan<- prometheus.Metric, tasks []types.ActiveTask, commonLabelValues []string) {
+	now := time.Now().Unix()
+
+	for _, task := range tasks {
+		if !isCompactionTask(task.Type) {
+			continue
+		}
+
+		// /_active_tasks may include tasks from every node in the cluster. Because
+		// this exporter runs as a sidecar on each CouchDB pod, only emit tasks that
+		// belong to this sidecar's CouchDB node to avoid duplicate series.
+		if task.Node != "" && c.labels.NodeName != "" && task.Node != c.labels.NodeName {
+			continue
+		}
+
+		ageSeconds := secondsSince(now, task.StartedOn)
+		updateAgeSeconds := secondsSince(now, task.UpdatedOn)
+		remainingChanges := task.TotalChanges - task.ChangesDone
+		if remainingChanges < 0 {
+			remainingChanges = 0
+		}
+
+		changesPerSecond := 0.0
+		estimatedRemainingSeconds := 0.0
+		if ageSeconds > 0 && task.ChangesDone > 0 {
+			changesPerSecond = float64(task.ChangesDone) / float64(ageSeconds)
+			if changesPerSecond > 0 {
+				estimatedRemainingSeconds = float64(remainingChanges) / changesPerSecond
+			}
+		}
+
+		taskLabelValues := append(commonLabelValues,
+			task.Type,
+			hashLabel(task.Database),
+			emptyLabelValue(task.DesignDocument),
+			emptyLabelValue(task.PID),
+		)
+
+		ch <- prometheus.MustNewConstMetric(c.activeCompactionTask, prometheus.GaugeValue, 1, taskLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.activeCompactionProgressPercent, prometheus.GaugeValue, float64(task.Progress), taskLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.activeCompactionChangesDone, prometheus.GaugeValue, float64(task.ChangesDone), taskLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.activeCompactionTotalChanges, prometheus.GaugeValue, float64(task.TotalChanges), taskLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.activeCompactionAgeSeconds, prometheus.GaugeValue, float64(ageSeconds), taskLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.activeCompactionUpdateAgeSeconds, prometheus.GaugeValue, float64(updateAgeSeconds), taskLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.activeCompactionRemainingChanges, prometheus.GaugeValue, float64(remainingChanges), taskLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.activeCompactionChangesPerSecond, prometheus.GaugeValue, changesPerSecond, taskLabelValues...)
+		ch <- prometheus.MustNewConstMetric(c.activeCompactionEstimatedRemaining, prometheus.GaugeValue, estimatedRemainingSeconds, taskLabelValues...)
+	}
+}
+
+func isCompactionTask(taskType string) bool {
+	return taskType == "database_compaction" || taskType == "view_compaction"
+}
+
+func secondsSince(now, timestamp int64) int64 {
+	if timestamp <= 0 || now <= timestamp {
+		return 0
+	}
+	return now - timestamp
+}
+
+func hashLabel(value string) string {
+	if value == "" {
+		return "unknown"
+	}
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func emptyLabelValue(value string) string {
+	if value == "" {
+		return "none"
+	}
+	return value
 }
 
 // UpdateLabels updates the common labels (useful if node name is discovered after creation).

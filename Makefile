@@ -16,10 +16,19 @@ all: build
 build:
 	CGO_ENABLED=0 $(GO) build $(GOFLAGS) -o bin/$(BINARY_NAME) .
 
-# Build for Linux (useful for cross-compilation on macOS)
-.PHONY: build-linux
-build-linux:
+# Build for Linux AMD64
+.PHONY: build-linux-amd64
+build-linux-amd64:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build $(GOFLAGS) -o bin/$(BINARY_NAME)-linux-amd64 .
+
+# Build for Linux ARM64
+.PHONY: build-linux-arm64
+build-linux-arm64:
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build $(GOFLAGS) -o bin/$(BINARY_NAME)-linux-arm64 .
+
+# Build for all supported Linux architectures
+.PHONY: build-linux-all
+build-linux-all: build-linux-amd64 build-linux-arm64
 
 # Run tests
 .PHONY: test
@@ -69,7 +78,7 @@ lint:
 vet:
 	$(GO) vet ./...
 
-# Build Docker image
+# Build Docker image (single architecture, for local development)
 .PHONY: docker-build
 docker-build:
 	docker build -t $(IMAGE_NAME):$(IMAGE_TAG) .
@@ -78,6 +87,17 @@ docker-build:
 .PHONY: docker-build-tag
 docker-build-tag:
 	docker build -t $(IMAGE_NAME):$(TAG) .
+
+# Build multi-arch Docker image using buildx (requires: docker buildx create --use)
+# Use --push to push directly to registry, or --load for single-arch local load
+.PHONY: docker-buildx
+docker-buildx:
+	docker buildx build --platform linux/amd64,linux/arm64 -t $(IMAGE_NAME):$(IMAGE_TAG) .
+
+# Build and push multi-arch Docker image to registry
+.PHONY: docker-buildx-push
+docker-buildx-push:
+	docker buildx build --platform linux/amd64,linux/arm64 -t $(IMAGE_NAME):$(IMAGE_TAG) --push .
 
 # Run Docker tests
 .PHONY: docker-test
@@ -104,19 +124,23 @@ docker-run:
 .PHONY: help
 help:
 	@echo "Available targets:"
-	@echo "  build          - Build the binary"
-	@echo "  build-linux    - Build for Linux (cross-compile)"
-	@echo "  test           - Run tests"
-	@echo "  test-coverage  - Run tests with coverage report"
-	@echo "  run            - Run the application locally"
-	@echo "  clean          - Clean build artifacts"
-	@echo "  deps           - Download dependencies"
-	@echo "  tidy           - Tidy dependencies"
-	@echo "  fmt            - Format code"
-	@echo "  lint           - Lint code (requires golangci-lint)"
-	@echo "  vet            - Vet code"
-	@echo "  docker-build   - Build Docker image"
-	@echo "  docker-test    - Run tests in Docker"
-	@echo "  docker-push    - Push Docker image"
-	@echo "  docker-run     - Run Docker container locally"
-	@echo "  help           - Show this help"
+	@echo "  build              - Build the binary (native architecture)"
+	@echo "  build-linux-amd64  - Build for Linux AMD64"
+	@echo "  build-linux-arm64  - Build for Linux ARM64"
+	@echo "  build-linux-all    - Build for all Linux architectures"
+	@echo "  test               - Run tests"
+	@echo "  test-coverage      - Run tests with coverage report"
+	@echo "  run                - Run the application locally"
+	@echo "  clean              - Clean build artifacts"
+	@echo "  deps               - Download dependencies"
+	@echo "  tidy               - Tidy dependencies"
+	@echo "  fmt                - Format code"
+	@echo "  lint               - Lint code (requires golangci-lint)"
+	@echo "  vet                - Vet code"
+	@echo "  docker-build       - Build Docker image (single arch)"
+	@echo "  docker-buildx      - Build multi-arch Docker image (amd64, arm64)"
+	@echo "  docker-buildx-push - Build and push multi-arch Docker image"
+	@echo "  docker-test        - Run tests in Docker"
+	@echo "  docker-push        - Push Docker image"
+	@echo "  docker-run         - Run Docker container locally"
+	@echo "  help               - Show this help"

@@ -3,7 +3,11 @@
 # =============================================================================
 # Build stage
 # =============================================================================
-FROM golang:1.23.9-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.23.9-alpine AS build
+
+# TARGETARCH is automatically set by Docker BuildKit (amd64, arm64, etc.)
+ARG TARGETOS=linux
+ARG TARGETARCH
 
 WORKDIR /app
 
@@ -17,10 +21,10 @@ RUN go mod download && go mod verify
 # Copy source code
 COPY . .
 
-# Build the binary
+# Build the binary for the target architecture
 # CGO_ENABLED=0 for static binary
 # -ldflags="-w -s" to strip debug info for smaller binary
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /couchdb-system-metrics-exporter .
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /couchdb-system-metrics-exporter .
 
 # =============================================================================
 # Test stage (optional - run with: docker build --target=test .)

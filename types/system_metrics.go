@@ -25,6 +25,21 @@ type SystemMetrics struct {
 	Distribution            map[string]interface{} `json:"distribution"`
 }
 
+// ActiveTask represents one task from CouchDB's /_active_tasks endpoint.
+type ActiveTask struct {
+	Type           string `json:"type"`
+	Database       string `json:"database"`
+	DesignDocument string `json:"design_document"`
+	Progress       int64  `json:"progress"`
+	ChangesDone    int64  `json:"changes_done"`
+	TotalChanges   int64  `json:"total_changes"`
+	StartedOn      int64  `json:"started_on"`
+	UpdatedOn      int64  `json:"updated_on"`
+	PID            string `json:"pid"`
+	Node           string `json:"node"`
+	Status         string `json:"status"`
+}
+
 // Memory represents the memory section of the _system response.
 type Memory struct {
 	Other         int64 `json:"other"`
